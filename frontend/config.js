@@ -3,3 +3,4 @@
 // Example:
 //   window.PYVIS_API_BASE = "https://your-backend.onrender.com";
 window.PYVIS_API_BASE = "";
+
