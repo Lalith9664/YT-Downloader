@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Multi-user local web server backing the PyVis YouTube Downloader frontend.
+"""Multi-user backend API server for PyVis YouTube Downloader.
 
-Each browser receives its own isolated session (via an HttpOnly session cookie)
-and its own download queue + live SSE stream. Finished files are held in a
-temporary per-job directory, streamed directly to the visitor's device as a
-browser attachment download, and automatically cleaned up afterwards.
+Can be deployed standalone (Docker / Render / Railway / Fly.io / VPS) behind a
+static Netlify frontend, or run locally alongside ../frontend/.
 
-Run from the repository root with the project virtual environment:
-    .venv/bin/python frontend/server.py
+Each browser receives its own isolated session via an HttpOnly cookie (same
+origin) or an X-PyVis-Session token (cross-origin, e.g. Netlify -> backend, so
+sessions work reliably even when third-party cookies are blocked on Safari/iOS).
+
+Environment variables:
+    HOST            Bind address (default 127.0.0.1; set 0.0.0.0 in containers)
+    PORT            Listen port (default 8765)
+    ALLOWED_HOSTS   Comma-separated extra Host values (or "*" to accept any Host)
+    ALLOWED_ORIGINS Comma-separated CORS origins allowed (e.g. https://site.netlify.app)
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import atexit
 import collections
 import json
 import mimetypes
+import os
 import queue
 import re
 import secrets
@@ -33,12 +39,13 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-FRONTEND_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = FRONTEND_DIR.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+BACKEND_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BACKEND_DIR.parent
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 import youtube_downloader as yd  # noqa: E402
 
@@ -58,6 +65,7 @@ CLEANUP_INTERVAL_SECONDS = 60.0
 STREAM_CHUNK_BYTES = 64 * 1024
 
 SESSION_COOKIE_NAME = "pyvis_sid"
+SESSION_HEADER_NAME = "X-PyVis-Session"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -66,16 +74,66 @@ STATIC_FILES = {
     "/": "index.html",
     "/index.html": "index.html",
     "/styles.css": "styles.css",
+    "/config.js": "config.js",
     "/app.js": "app.js",
     "/favicon.svg": "favicon.svg",
     "/favicon.ico": "favicon.svg",
 }
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-EXTRA_ALLOWED_HOSTS = {"safeness-barmaid-stricken.ngrok-free.dev"}
-ALLOWED_HOSTS = LOOPBACK_HOSTS | EXTRA_ALLOWED_HOSTS
+DEFAULT_EXTRA_HOSTS = {"safeness-barmaid-stricken.ngrok-free.dev"}
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 ACTIVE_STATUSES = {"queued", "resolving", "downloading", "merging"}
 PARTIAL_SUFFIXES = (".part", ".ytdl", ".temp")
+
+
+def parse_csv_env(name: str) -> list[str]:
+    raw = os.environ.get(name, "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def normalize_origin(raw: str) -> str:
+    return raw.strip().rstrip("/").lower()
+
+
+def build_default_allowed_hosts() -> tuple[set[str], bool]:
+    hosts = set(DEFAULT_EXTRA_HOSTS)
+    allow_any = False
+    for entry in parse_csv_env("ALLOWED_HOSTS"):
+        if entry == "*":
+            allow_any = True
+        else:
+            parsed = urlparse(entry if "://" in entry else f"http://{entry}")
+            if parsed.hostname:
+                hosts.add(parsed.hostname.lower())
+    for env_key in ("RENDER_EXTERNAL_HOSTNAME", "RAILWAY_PUBLIC_DOMAIN"):
+        val = (os.environ.get(env_key) or "").strip().lower()
+        if val:
+            hosts.add(val)
+    fly_app = (os.environ.get("FLY_APP_NAME") or "").strip().lower()
+    if fly_app:
+        hosts.add(f"{fly_app}.fly.dev")
+    return hosts, allow_any
+
+
+def build_default_allowed_origins() -> set[str]:
+    return {normalize_origin(o) for o in parse_csv_env("ALLOWED_ORIGINS") if normalize_origin(o)}
+
+
+def origin_matches_pattern(origin: str, pattern: str) -> bool:
+    if origin == pattern:
+        return True
+    # Support explicit subdomain patterns like "https://*.netlify.app".
+    if "*." in pattern:
+        parsed_o = urlparse(origin)
+        parsed_p = urlparse(pattern)
+        if parsed_o.scheme != parsed_p.scheme or parsed_o.port != parsed_p.port:
+            return False
+        host_p = (parsed_p.hostname or "").lower()
+        host_o = (parsed_o.hostname or "").lower()
+        if host_p.startswith("*."):
+            suffix = host_p[1:]  # ".netlify.app"
+            return host_o.endswith(suffix) and len(host_o) > len(suffix)
+    return False
 
 
 class DownloadCancelled(Exception):
@@ -115,13 +173,16 @@ def get_environment_info() -> dict[str, Any]:
     }
 
 
-def get_config_payload() -> dict[str, Any]:
-    return {
+def get_config_payload(session_id: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "qualities": list(yd.QUALITIES),
         "default_quality": "best",
         "file_ttl_seconds": FILE_TTL_SECONDS,
         "env": get_environment_info(),
     }
+    if session_id:
+        payload["session_id"] = session_id
+    return payload
 
 
 def safe_thumbnail_url(raw: str | None) -> str | None:
@@ -242,7 +303,6 @@ def resolve_downloaded_filepath(info: dict[str, Any] | None, downloader: Any, jo
         if full.is_file() and full.is_relative_to(resolved_dir):
             return full
 
-    # Fallback: pick the largest non-partial file created inside the job temp dir.
     files: list[Path] = []
     if resolved_dir.is_dir():
         for entry in resolved_dir.iterdir():
@@ -258,7 +318,7 @@ def inspect_url(raw_url: str) -> dict[str, Any]:
     if yt_dlp is None:
         raise RuntimeError(
             "yt-dlp is not installed in the server environment. "
-            "Run: .venv/bin/python frontend/server.py"
+            "Install dependencies with: pip install -r backend/requirements.txt"
         )
     canonical = yd.video_url(raw_url)
     runtimes = {name: {} for name in ("deno", "node") if shutil.which(name)}
@@ -406,7 +466,6 @@ class EventBroker:
             try:
                 q.put_nowait(payload)
             except queue.Full:
-                # Drop oldest buffered update for a slow consumer so live state wins.
                 try:
                     q.get_nowait()
                 except queue.Empty:
@@ -775,7 +834,7 @@ class DownloadManager:
                 job.status = "failed"
                 job.error = (
                     "yt-dlp is not installed in the server environment. "
-                    "Run .venv/bin/python frontend/server.py"
+                    "Install dependencies with: pip install -r backend/requirements.txt"
                 )
                 job.phase_label = "Missing yt-dlp"
                 job.completed_at = time.time()
@@ -1027,8 +1086,27 @@ class PyVisServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], manager: DownloadManager):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        manager: DownloadManager,
+        allowed_hosts: set[str] | None = None,
+        allow_any_host: bool = False,
+        allowed_origins: set[str] | None = None,
+    ):
         self.manager = manager
+        if allowed_hosts is None:
+            env_hosts, env_any = build_default_allowed_hosts()
+            self.allowed_hosts = LOOPBACK_HOSTS | env_hosts
+            self.allow_any_host = allow_any_host or env_any
+        else:
+            self.allowed_hosts = LOOPBACK_HOSTS | {h.lower() for h in allowed_hosts}
+            self.allow_any_host = allow_any_host
+        self.allowed_origins = (
+            build_default_allowed_origins()
+            if allowed_origins is None
+            else {normalize_origin(o) for o in allowed_origins if normalize_origin(o)}
+        )
         super().__init__(server_address, RequestHandler)
 
 
@@ -1050,24 +1128,42 @@ class RequestHandler(BaseHTTPRequestHandler):
         proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         if proto == "https":
             return True
-        return self._request_host() in EXTRA_ALLOWED_HOSTS
+        return self._request_host() in (self.server.allowed_hosts - LOOPBACK_HOSTS)
 
     def _check_host(self) -> bool:
-        return self._request_host() in ALLOWED_HOSTS
+        if self.server.allow_any_host:
+            return True
+        return self._request_host() in self.server.allowed_hosts
+
+    def _is_explicit_cors_origin(self, origin: str) -> bool:
+        norm = normalize_origin(origin)
+        return any(origin_matches_pattern(norm, pat) for pat in self.server.allowed_origins)
+
+    def _matched_cors_origin(self) -> str | None:
+        raw_origin = (self.headers.get("Origin") or "").strip()
+        if not raw_origin:
+            return None
+        if self._is_explicit_cors_origin(raw_origin):
+            return raw_origin
+        return None
 
     def _check_origin(self) -> bool:
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return True
+        if self._is_explicit_cors_origin(origin):
+            return True
         parsed = urlparse(origin)
         origin_host = (parsed.hostname or "").lower()
-        if not origin_host or origin_host not in ALLOWED_HOSTS:
+        if not origin_host:
             return False
         origin_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
         if origin_host in LOOPBACK_HOSTS:
             if parsed.scheme not in {"http", "https"}:
                 return False
             return origin_port == self.server.server_address[1]
+        if origin_host not in self.server.allowed_hosts and not self.server.allow_any_host:
+            return False
         request_host = self._request_host()
         return (
             parsed.scheme == "https"
@@ -1075,7 +1171,32 @@ class RequestHandler(BaseHTTPRequestHandler):
             and (origin_host == request_host or request_host in LOOPBACK_HOSTS)
         )
 
-    def _get_session_id(self) -> tuple[str, bool]:
+    def _send_cors_headers(self, preflight: bool = False) -> None:
+        allowed_origin = self._matched_cors_origin()
+        if not allowed_origin:
+            return
+        self.send_header("Access-Control-Allow-Origin", allowed_origin)
+        self.send_header("Access-Control-Allow-Credentials", "true")
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
+        if preflight:
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                f"Content-Type, {SESSION_HEADER_NAME}, ngrok-skip-browser-warning",
+            )
+            self.send_header("Access-Control-Max-Age", "600")
+
+    def _get_session_id(self) -> tuple[str, bool, bool]:
+        """Return (session_id, is_new, from_token)."""
+        header_sid = (self.headers.get(SESSION_HEADER_NAME) or "").strip()
+        if header_sid and SESSION_ID_RE.fullmatch(header_sid):
+            return header_sid, False, True
+
+        query_sid = parse_qs(urlparse(self.path).query).get("sid", [""])[0].strip()
+        if query_sid and SESSION_ID_RE.fullmatch(query_sid):
+            return query_sid, False, True
+
         raw_cookie = self.headers.get("Cookie")
         if raw_cookie:
             cookie = SimpleCookie()
@@ -1085,18 +1206,22 @@ class RequestHandler(BaseHTTPRequestHandler):
                 cookie = SimpleCookie()
             morsel = cookie.get(SESSION_COOKIE_NAME)
             if morsel and SESSION_ID_RE.fullmatch(morsel.value):
-                return morsel.value, False
-        return secrets.token_urlsafe(24), True
+                return morsel.value, False, False
+
+        return secrets.token_urlsafe(24), True, False
 
     def _send_session_cookie(self, session_id: str) -> None:
+        cross_origin = self._matched_cors_origin() is not None
+        is_https = self._is_https_request()
+        same_site = "None" if (cross_origin and is_https) else "Lax"
         parts = [
             f"{SESSION_COOKIE_NAME}={session_id}",
             "Path=/",
             "HttpOnly",
-            "SameSite=Lax",
+            f"SameSite={same_site}",
             "Max-Age=2592000",
         ]
-        if self._is_https_request():
+        if is_https or same_site == "None":
             parts.append("Secure")
         self.send_header("Set-Cookie", "; ".join(parts))
 
@@ -1112,6 +1237,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_cors_headers()
         if set_cookie_sid:
             self._send_session_cookie(set_cookie_sid)
         self.end_headers()
@@ -1134,15 +1260,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object.")
         return data
 
-    def _serve_static(self, path: str, set_cookie_sid: str | None = None) -> None:
+    def _serve_static(self, path: str, set_cookie_sid: str | None = None) -> bool:
         filename = STATIC_FILES.get(path)
         if not filename:
-            self._send_json({"error": "Not found."}, HTTPStatus.NOT_FOUND)
-            return
+            return False
         file_path = FRONTEND_DIR / filename
         if not file_path.is_file():
-            self._send_json({"error": "Asset missing."}, HTTPStatus.NOT_FOUND)
-            return
+            return False
         data = file_path.read_bytes()
         mime_type, _ = mimetypes.guess_type(str(file_path))
         if filename.endswith(".js"):
@@ -1159,8 +1283,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_session_cookie(set_cookie_sid)
         self.end_headers()
         self.wfile.write(data)
+        return True
 
-    def _serve_events(self, session_id: str, is_new: bool) -> None:
+    def _serve_events(self, session_id: str, set_cookie_sid: str | None) -> None:
         broker = self.server.manager.get_broker(session_id)
         client_queue = broker.subscribe()
         try:
@@ -1169,8 +1294,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
-            if is_new:
-                self._send_session_cookie(session_id)
+            self._send_cors_headers()
+            if set_cookie_sid:
+                self._send_session_cookie(set_cookie_sid)
             self.end_headers()
 
             snapshot = {
@@ -1212,6 +1338,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                     self.send_header("Content-Range", f"bytes */{file_size}")
                     self.send_header("Content-Length", "0")
+                    self._send_cors_headers()
                     self.end_headers()
                     return
                 start, end = parsed
@@ -1225,6 +1352,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(content_length))
+            self._send_cors_headers()
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.end_headers()
@@ -1246,6 +1374,22 @@ class RequestHandler(BaseHTTPRequestHandler):
         finally:
             self.server.manager.release_file(session_id, job_id, file_path)
 
+    def do_OPTIONS(self) -> None:
+        if not self._check_host():
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self._matched_cors_origin() is None:
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers(preflight=True)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_HEAD(self) -> None:
         if not self._check_host():
             self.send_response(HTTPStatus.FORBIDDEN)
@@ -1255,8 +1399,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         file_match = re.fullmatch(r"/api/downloads/([a-f0-9]+)/file", path)
         if file_match:
-            session_id, _ = self._get_session_id()
+            session_id, _, _ = self._get_session_id()
             self._serve_download_file(session_id, file_match.group(1), head_only=True)
+            return
+        if path in {"/", "/health"}:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         self.send_response(HTTPStatus.NOT_FOUND)
         self.send_header("Content-Length", "0")
@@ -1267,25 +1416,34 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Forbidden host."}, HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
-        session_id, is_new = self._get_session_id()
-        set_cookie = session_id if is_new else None
+        if path == "/health":
+            self._send_json({"status": "ok", "service": "pyvis-backend", "env": get_environment_info()})
+            return
+
+        session_id, is_new, from_token = self._get_session_id()
+        set_cookie = session_id if (is_new and not from_token) else None
+        cross_origin = self._matched_cors_origin() is not None
 
         if path == "/api/config":
-            self._send_json(get_config_payload(), set_cookie_sid=set_cookie)
+            expose_sid = session_id if (cross_origin or from_token) else None
+            self._send_json(get_config_payload(session_id=expose_sid), set_cookie_sid=set_cookie)
             return
         if path == "/api/downloads":
             self._send_json({"jobs": self.server.manager.list_jobs(session_id)}, set_cookie_sid=set_cookie)
             return
         if path == "/api/events":
-            self._serve_events(session_id, is_new)
+            self._serve_events(session_id, set_cookie)
             return
         file_match = re.fullmatch(r"/api/downloads/([a-f0-9]+)/file", path)
         if file_match:
             self._serve_download_file(session_id, file_match.group(1), head_only=False)
             return
         if path in STATIC_FILES:
-            self._serve_static(path, set_cookie_sid=set_cookie if path in {"/", "/index.html"} else None)
-            return
+            if self._serve_static(path, set_cookie_sid=set_cookie if path in {"/", "/index.html"} else None):
+                return
+            if path == "/":
+                self._send_json({"service": "pyvis-backend", "status": "ok"})
+                return
         self._send_json({"error": "Not found."}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
@@ -1293,8 +1451,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Forbidden."}, HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
-        session_id, is_new = self._get_session_id()
-        set_cookie = session_id if is_new else None
+        session_id, is_new, from_token = self._get_session_id()
+        set_cookie = session_id if (is_new and not from_token) else None
 
         if path == "/api/inspect":
             try:
@@ -1379,8 +1537,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Forbidden."}, HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
-        session_id, is_new = self._get_session_id()
-        set_cookie = session_id if is_new else None
+        session_id, is_new, from_token = self._get_session_id()
+        set_cookie = session_id if (is_new and not from_token) else None
 
         remove_match = re.fullmatch(r"/api/downloads/([a-f0-9]+)", path)
         if remove_match:
@@ -1394,18 +1552,40 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run the PyVis YouTube Downloader web UI.")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
-    parser.add_argument("--port", type=int, default=8765, help="Port to listen on (default 8765).")
+    default_host = os.environ.get("HOST", "127.0.0.1")
+    default_port = int(os.environ.get("PORT", "8765"))
+    parser = argparse.ArgumentParser(description="Run the PyVis YouTube Downloader backend server.")
+    parser.add_argument("--host", default=default_host, help="Bind address (default HOST env or 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=default_port, help="Port to listen on (default PORT env or 8765).")
+    parser.add_argument("--allow-host", action="append", default=[], help="Additional Host header to accept (repeatable).")
+    parser.add_argument("--allow-origin", action="append", default=[], help="Additional CORS Origin to allow (repeatable).")
     parser.add_argument("--open", action="store_true", help="Open the UI in your default browser.")
     args = parser.parse_args()
 
-    if args.host not in LOOPBACK_HOSTS:
-        parser.error("For safety, only loopback hosts (127.0.0.1, localhost, ::1) are supported.")
+    allowed_hosts, allow_any_host = build_default_allowed_hosts()
+    for h in args.allow_host:
+        if h.strip() == "*":
+            allow_any_host = True
+        elif h.strip():
+            parsed = urlparse(h if "://" in h else f"http://{h}")
+            if parsed.hostname:
+                allowed_hosts.add(parsed.hostname.lower())
+
+    allowed_origins = build_default_allowed_origins()
+    for o in args.allow_origin:
+        norm = normalize_origin(o)
+        if norm:
+            allowed_origins.add(norm)
 
     manager = DownloadManager()
     try:
-        server = PyVisServer((args.host, args.port), manager)
+        server = PyVisServer(
+            (args.host, args.port),
+            manager,
+            allowed_hosts=allowed_hosts,
+            allow_any_host=allow_any_host,
+            allowed_origins=allowed_origins,
+        )
     except OSError as exc:
         manager.cleanup_temp_root()
         print(f"Could not start server on http://{args.host}:{args.port} — {exc}", file=sys.stderr)
@@ -1413,11 +1593,13 @@ def main() -> int:
 
     host, port = server.server_address[:2]
     url = f"http://{host}:{port}"
-    print(f"PyVis YouTube Downloader (multi-user) running at {url}", flush=True)
+    print(f"PyVis backend (multi-user) running at {url}", flush=True)
+    if allowed_origins:
+        print(f"Allowed CORS origins: {', '.join(sorted(allowed_origins))}", flush=True)
     if yt_dlp is None:
         print(
             "Note: yt-dlp is not installed in this Python interpreter. "
-            "Start with: .venv/bin/python frontend/server.py",
+            "Start with: .venv/bin/python backend/server.py",
             file=sys.stderr,
             flush=True,
         )

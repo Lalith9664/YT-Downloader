@@ -1,6 +1,19 @@
 const STORAGE_KEYS = {
   theme: "pyvis.theme",
+  session: "pyvis.session_id",
 };
+
+const API_BASE = String(window.PYVIS_API_BASE || "").trim().replace(/\/+$/, "");
+const API_URL_OBJ = (() => {
+  if (!API_BASE) return null;
+  try {
+    return new URL(API_BASE, window.location.origin);
+  } catch {
+    return null;
+  }
+})();
+const IS_CROSS_ORIGIN = Boolean(API_URL_OBJ && API_URL_OBJ.origin !== window.location.origin);
+const IS_NGROK_FREE = Boolean(API_URL_OBJ && /\.ngrok-free\.(dev|app)$/i.test(API_URL_OBJ.hostname));
 
 const ACTIVE_STATUSES = new Set(["queued", "resolving", "downloading", "merging"]);
 const DONE_STATUSES = new Set(["completed"]);
@@ -39,6 +52,7 @@ const state = {
   reconnectTimer: null,
   domRefs: new Map(),
   autoDownloadedIds: new Set(),
+  sessionId: null,
 };
 
 const el = {
@@ -285,10 +299,32 @@ function parseInputLinks(text) {
 }
 
 /* API */
+function apiUrl(path) {
+  return API_BASE ? `${API_BASE}${path}` : path;
+}
+
+function withSessionQuery(url) {
+  if (!IS_CROSS_ORIGIN || !state.sessionId) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}sid=${encodeURIComponent(state.sessionId)}`;
+}
+
+function fileDownloadUrl(job) {
+  return withSessionQuery(apiUrl(job.download_url));
+}
+
 async function apiRequest(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (IS_CROSS_ORIGIN && state.sessionId) {
+    headers["X-PyVis-Session"] = state.sessionId;
+  }
+  if (IS_NGROK_FREE) {
+    headers["ngrok-skip-browser-warning"] = "true";
+  }
+  const response = await fetch(apiUrl(path), {
+    credentials: "include",
     ...options,
+    headers,
   });
   let data = {};
   try {
@@ -846,8 +882,9 @@ function patchJobCard(refs, job) {
     }
     if (job.file_ready && job.download_url) {
       const saveLink = document.createElement("a");
-      saveLink.href = job.download_url;
+      saveLink.href = fileDownloadUrl(job);
       saveLink.setAttribute("download", job.filename || "");
+      saveLink.rel = "noopener";
       saveLink.className = "save-device-btn";
       saveLink.title = "Save to your device";
       const icon = ICONS.download();
@@ -931,8 +968,9 @@ function triggerDeviceDownload(job) {
   if (state.autoDownloadedIds.has(job.id)) return;
   state.autoDownloadedIds.add(job.id);
   const link = document.createElement("a");
-  link.href = job.download_url;
+  link.href = fileDownloadUrl(job);
   link.setAttribute("download", job.filename || "");
+  link.rel = "noopener";
   link.style.display = "none";
   document.body.appendChild(link);
   link.click();
@@ -1027,7 +1065,8 @@ function connectEvents() {
     state.eventSource.close();
     state.eventSource = null;
   }
-  const source = new EventSource("/api/events");
+  const eventsUrl = withSessionQuery(apiUrl("/api/events"));
+  const source = new EventSource(eventsUrl, { withCredentials: true });
   state.eventSource = source;
 
   source.addEventListener("open", () => {
@@ -1179,14 +1218,23 @@ async function init() {
   bindEvents();
   updateComposerState();
 
+  if (IS_CROSS_ORIGIN) {
+    state.sessionId = readStorage(STORAGE_KEYS.session) || null;
+  }
+
   try {
     const config = await apiRequest("/api/config");
     state.config = config;
+    if (IS_CROSS_ORIGIN && config.session_id) {
+      state.sessionId = config.session_id;
+      writeStorage(STORAGE_KEYS.session, config.session_id);
+    }
     renderEnvironment(config.env);
   } catch (err) {
     el.connectionBanner.classList.remove("hidden");
-    el.connectionBannerText.textContent =
-      "Could not reach local server. Start it with: .venv/bin/python frontend/server.py";
+    el.connectionBannerText.textContent = API_BASE
+      ? `Could not reach backend at ${API_BASE}. Check that it is running and allows this origin.`
+      : "Could not reach backend server. Start it with: .venv/bin/python backend/server.py";
   }
 
   connectEvents();
