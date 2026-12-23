@@ -9,17 +9,22 @@ origin) or an X-PyVis-Session token (cross-origin, e.g. Netlify -> backend, so
 sessions work reliably even when third-party cookies are blocked on Safari/iOS).
 
 Environment variables:
-    HOST            Bind address (default 127.0.0.1; set 0.0.0.0 in containers)
-    PORT            Listen port (default 8765)
-    ALLOWED_HOSTS   Comma-separated extra Host values (or "*" to accept any Host)
-    ALLOWED_ORIGINS Comma-separated CORS origins allowed (e.g. https://site.netlify.app)
+    HOST                Bind address (default 127.0.0.1; set 0.0.0.0 in containers)
+    PORT                Listen port (default 8765)
+    ALLOWED_HOSTS       Comma-separated extra Host values (or "*" to accept any Host)
+    ALLOWED_ORIGINS     Comma-separated CORS origins allowed (e.g. https://site.netlify.app)
+    YT_DLP_COOKIES_B64  Optional base64-encoded Netscape cookies.txt for yt-dlp auth
+    YT_DLP_COOKIES_FILE Optional path to a Netscape cookies.txt file for yt-dlp auth
 """
 
 from __future__ import annotations
 
 import argparse
 import atexit
+import base64
+import binascii
 import collections
+import contextlib
 import json
 import mimetypes
 import os
@@ -314,6 +319,59 @@ def resolve_downloaded_filepath(info: dict[str, Any] | None, downloader: Any, jo
     return files[0]
 
 
+def load_cookie_bytes() -> bytes | None:
+    b64_raw = os.environ.get("YT_DLP_COOKIES_B64", "").strip()
+    if b64_raw:
+        compact = re.sub(r"\s+", "", b64_raw)
+        try:
+            decoded = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError):
+            print("Warning: YT_DLP_COOKIES_B64 is not valid base64; ignoring.", file=sys.stderr, flush=True)
+            return None
+        return decoded if decoded.strip() else None
+
+    file_raw = os.environ.get("YT_DLP_COOKIES_FILE", "").strip()
+    if file_raw:
+        path = Path(file_raw).expanduser()
+        if path.is_file():
+            try:
+                data = path.read_bytes()
+            except OSError:
+                print("Warning: YT_DLP_COOKIES_FILE could not be read; ignoring.", file=sys.stderr, flush=True)
+                return None
+            return data if data.strip() else None
+        print("Warning: YT_DLP_COOKIES_FILE does not exist; ignoring.", file=sys.stderr, flush=True)
+    return None
+
+
+@contextlib.contextmanager
+def cookiefile_context(base_dir: Path | None = None):
+    """Yield a private, per-call writable cookies.txt path (deleted on exit)."""
+    data = load_cookie_bytes()
+    if not data:
+        yield None
+        return
+    fd, tmp_name = tempfile.mkstemp(
+        prefix="pyvis_ck_",
+        suffix=".txt",
+        dir=str(base_dir) if base_dir is not None else None,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        yield str(tmp_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def inspect_url(raw_url: str) -> dict[str, Any]:
     if yt_dlp is None:
         raise RuntimeError(
@@ -322,7 +380,7 @@ def inspect_url(raw_url: str) -> dict[str, Any]:
         )
     canonical = yd.video_url(raw_url)
     runtimes = {name: {} for name in ("deno", "node") if shutil.which(name)}
-    opts = {
+    opts: dict[str, Any] = {
         "js_runtimes": runtimes,
         "noplaylist": True,
         "quiet": True,
@@ -331,8 +389,11 @@ def inspect_url(raw_url: str) -> dict[str, Any]:
         "socket_timeout": 20,
     }
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(canonical, download=False)
+        with cookiefile_context() as cookie_path:
+            if cookie_path:
+                opts["cookiefile"] = cookie_path
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(canonical, download=False)
     except yt_dlp.utils.DownloadError as exc:
         raise RuntimeError(clean_error_message(str(exc))) from exc
     if not info:
@@ -970,43 +1031,46 @@ class DownloadManager:
 
         keep_temp_dir = False
         try:
-            with yt_dlp.YoutubeDL(opts) as downloader:
-                info = downloader.extract_info(url, download=True)
-                if info is None:
-                    raise RuntimeError("No downloadable video found.")
-                filepath = resolve_downloaded_filepath(info, downloader, job_dir)
-                if filepath is None or not filepath.is_file():
-                    raise RuntimeError("Finished processing, but output file was not found.")
-                file_size = filepath.stat().st_size
-                with self._lock:
-                    sess = self._sessions.get(session_id)
-                    current = sess.jobs.get(job_id) if sess else None
-                    if not sess or not current or current.cancel_event.is_set():
-                        raise DownloadCancelled()
-                    current.title = info.get("title") or current.title or url
-                    current.uploader = info.get("uploader") or info.get("channel") or current.uploader
-                    current.duration = info.get("duration") or current.duration
-                    thumb = safe_thumbnail_url(info.get("thumbnail"))
-                    if thumb:
-                        current.thumbnail = thumb
-                    w = int(info.get("width") or 0)
-                    h = int(info.get("height") or 0)
-                    if w and h and h > w:
-                        current.is_short = True
-                    current.file_path = filepath
-                    current.filename = filepath.name
-                    current.total_bytes = file_size
-                    current.downloaded_bytes = file_size
-                    current.progress = 100.0
-                    current.speed = None
-                    current.eta = None
-                    now = time.time()
-                    current.completed_at = now
-                    current.expires_at = now + FILE_TTL_SECONDS
-                    current.status = "completed"
-                    current.phase_label = "Ready to save"
-                    keep_temp_dir = True
-                    self._emit_job(sess, current, force=True)
+            with cookiefile_context(self._temp_root) as cookie_path:
+                if cookie_path:
+                    opts["cookiefile"] = cookie_path
+                with yt_dlp.YoutubeDL(opts) as downloader:
+                    info = downloader.extract_info(url, download=True)
+                    if info is None:
+                        raise RuntimeError("No downloadable video found.")
+                    filepath = resolve_downloaded_filepath(info, downloader, job_dir)
+                    if filepath is None or not filepath.is_file():
+                        raise RuntimeError("Finished processing, but output file was not found.")
+                    file_size = filepath.stat().st_size
+                    with self._lock:
+                        sess = self._sessions.get(session_id)
+                        current = sess.jobs.get(job_id) if sess else None
+                        if not sess or not current or current.cancel_event.is_set():
+                            raise DownloadCancelled()
+                        current.title = info.get("title") or current.title or url
+                        current.uploader = info.get("uploader") or info.get("channel") or current.uploader
+                        current.duration = info.get("duration") or current.duration
+                        thumb = safe_thumbnail_url(info.get("thumbnail"))
+                        if thumb:
+                            current.thumbnail = thumb
+                        w = int(info.get("width") or 0)
+                        h = int(info.get("height") or 0)
+                        if w and h and h > w:
+                            current.is_short = True
+                        current.file_path = filepath
+                        current.filename = filepath.name
+                        current.total_bytes = file_size
+                        current.downloaded_bytes = file_size
+                        current.progress = 100.0
+                        current.speed = None
+                        current.eta = None
+                        now = time.time()
+                        current.completed_at = now
+                        current.expires_at = now + FILE_TTL_SECONDS
+                        current.status = "completed"
+                        current.phase_label = "Ready to save"
+                        keep_temp_dir = True
+                        self._emit_job(sess, current, force=True)
         except DownloadCancelled:
             with self._lock:
                 sess = self._sessions.get(session_id)
@@ -1596,6 +1660,7 @@ def main() -> int:
     print(f"PyVis backend (multi-user) running at {url}", flush=True)
     if allowed_origins:
         print(f"Allowed CORS origins: {', '.join(sorted(allowed_origins))}", flush=True)
+    print(f"yt-dlp cookies configured: {'yes' if load_cookie_bytes() else 'no'}", flush=True)
     if yt_dlp is None:
         print(
             "Note: yt-dlp is not installed in this Python interpreter. "

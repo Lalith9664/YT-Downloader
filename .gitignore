@@ -8,9 +8,11 @@ __pycache__/
 *.py[cod]
 *.pyo
 
-# Environment files
+# Environment files and secrets
 .env
 .env.*
+cookies.txt
+*cookies*.txt
 
 # Logs and temporary download artifacts
 *.log
