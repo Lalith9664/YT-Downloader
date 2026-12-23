@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PyVis — YouTube Downloader</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("pyvis.theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4.5v10.5" />
+            <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+            <path d="M5.5 19h13" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>PyVis</h1>
+          <span class="brand-sub">YouTube Downloader</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="env-wrapper">
+          <button type="button" id="envBtn" class="env-pill" aria-expanded="false" aria-controls="envPanel">
+            <span class="status-dot" id="envDot"></span>
+            <span id="envLabel">Checking…</span>
+          </button>
+          <div id="envPanel" class="env-popover hidden" role="dialog" aria-label="Environment status">
+            <div class="env-popover-title">Environment</div>
+            <div class="env-list" id="envList"></div>
+            <div class="env-note" id="envNote"></div>
+          </div>
+        </div>
+
+        <button type="button" id="themeToggle" class="icon-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="connectionBanner" class="notice notice-warning hidden" role="status" aria-live="polite">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+        <path d="M12 9v4M12 17h.01" />
+      </svg>
+      <span id="connectionBannerText">Reconnecting to local server…</span>
+    </div>
+
+    <div id="envBanner" class="notice notice-warning hidden" role="alert">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" />
+        <path d="M12 8v4M12 16h.01" />
+      </svg>
+      <span id="envBannerText"></span>
+    </div>
+
+    <main>
+      <section class="composer-card" id="composerCard" aria-label="Add YouTube links">
+        <form id="downloadForm" novalidate>
+          <div class="composer-header">
+            <label for="urlInput" class="section-label">Video or Shorts links</label>
+            <div class="composer-quick-actions">
+              <button type="button" id="pasteBtn" class="chip-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                </svg>
+                Paste
+              </button>
+              <button type="button" id="clearInputBtn" class="chip-btn hidden">Clear</button>
+            </div>
+          </div>
+
+          <div class="textarea-wrap">
+            <textarea
+              id="urlInput"
+              rows="2"
+              placeholder="Paste one or more YouTube, Shorts, or youtu.be links — one per line…"
+              spellcheck="false"
+              autocomplete="off"
+            ></textarea>
+          </div>
+
+          <div class="parse-status" id="parseStatus" aria-live="polite"></div>
+
+          <div class="composer-footer">
+            <p class="footer-note">
+              <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to queue · Playlist &amp; tracking parameters are stripped automatically
+            </p>
+            <div class="footer-buttons">
+              <button type="button" id="previewBtn" class="btn btn-secondary" disabled>
+                <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+                <span id="previewBtnText">Preview</span>
+              </button>
+              <button type="submit" id="downloadBtn" class="btn btn-primary" disabled>
+                <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 4v11" />
+                  <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+                  <path d="M5 19h14" />
+                </svg>
+                <span id="downloadBtnText">Download</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section id="previewCard" class="preview-card hidden" aria-live="polite" aria-label="Video preview"></section>
+
+      <section class="queue-section" aria-label="Downloads">
+        <div class="queue-header">
+          <div class="queue-title-group">
+            <h2>Downloads</h2>
+            <span class="count-badge" id="totalCount">0</span>
+            <span class="live-speed hidden" id="liveSpeed"></span>
+          </div>
+
+          <div class="queue-controls">
+            <div class="filter-tabs" role="tablist" aria-label="Filter downloads">
+              <button type="button" class="filter-tab active" data-filter="all" role="tab" aria-selected="true">
+                All <span class="tab-count" id="countAll">0</span>
+              </button>
+              <button type="button" class="filter-tab" data-filter="active" role="tab" aria-selected="false">
+                Active <span class="tab-count" id="countActive">0</span>
+              </button>
+              <button type="button" class="filter-tab" data-filter="done" role="tab" aria-selected="false">
+                Ready <span class="tab-count" id="countDone">0</span>
+              </button>
+              <button type="button" class="filter-tab" data-filter="failed" role="tab" aria-selected="false">
+                Issues <span class="tab-count" id="countFailed">0</span>
+              </button>
+            </div>
+            <button type="button" id="clearFinishedBtn" class="chip-btn hidden">Clear finished</button>
+          </div>
+        </div>
+
+        <div id="jobsList" class="jobs-list"></div>
+
+        <div id="emptyState" class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="18" height="14" x="3" y="5" rx="3" />
+              <path d="m10 9.5 4.5 2.5-4.5 2.5v-5Z" />
+            </svg>
+          </div>
+          <h3 id="emptyTitle">No downloads yet</h3>
+          <p id="emptyText">Paste a video link above and press Download, or click Preview to check available resolutions first.</p>
+          <div class="format-examples" id="formatExamples">
+            <span>youtube.com/watch?v=…</span>
+            <span>youtube.com/shorts/…</span>
+            <span>youtu.be/…</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      Each browser has its own private queue. Videos download straight to your device and temporary server copies clear automatically.
+    </footer>
+  </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
+
